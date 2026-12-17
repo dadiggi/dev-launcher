@@ -36,6 +36,7 @@ MRU_FILE = CACHE_DIR / "mru.json"
 ZXNEXT_RULES_PATH = os.environ.get("DEV_LAUNCHER_ZXNEXT_RULES", "~/.ai/zxnext/rules.md")
 
 QUICK_TOOLS: List[Tuple[str, str, str]] = [
+    ("d", "deepseek", "claude-ds"),
     ("c", "claude", "claude"),
     ("a", "agy", "agy"),
     ("x", "codex", "codex"),
@@ -1143,7 +1144,7 @@ class DevLauncherApp:
                 assert proj is not None
                 self.select_project(proj)
         else:
-            # Check quick-launch tool hotkeys (c=claude, a=agy, x=codex)
+            # Check quick-launch tool hotkeys (d=claude-ds, c=claude, a=agy, x=codex)
             for tkey, _, tcmd in self.quick_tools:
                 if key == tkey:
                     self.activate_selected(items, cmd=tcmd)

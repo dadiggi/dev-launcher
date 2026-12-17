@@ -24,7 +24,7 @@ Fast, zero-dependency Python TUI project launcher for `~/dev` in WSL (or any Lin
 - **Side-by-side live preview**: Git branch, ahead/behind counts, modified/untracked file counts, last activity, recent commits, and auto-detected stack tags (`ZX Next`, `.NET / C#`, `Node / Web`, `Python`, `Rust`, `Go`, `Docker`, etc.).
 - **MRU sorting**: Remembers your most recently picked projects in `~/.cache/dev-launcher/mru.json` (`s` toggles `recent` ↔ `A–Z`).
 - **New folder wizard (`n`)**: Inline modal to create a folder inside `~/dev` with optional `git init` and ZX Next `AGENTS.md` pointer.
-- **Quick-launch hotkeys**: Jump into a project and launch `claude` (`c`), `agy` (`a`), `codex` (`x`), or VS Code `code .` (`v`) — automatically detected from `PATH`.
+- **Quick-launch hotkeys**: Jump into a project and launch `claude-ds` (`d`, DeepSeek), `claude` (`c`), `agy` (`a`), `codex` (`x`), or VS Code `code .` (`v`) — automatically detected from `PATH`.
 - **Smart WSL startup guard**: Auto-opens on fresh interactive WSL shells starting in `~`, `~/dev`, or `/mnt/*` (PowerShell/Windows paths), while staying out of the way in IDE terminals, `tmux`, subshells, and non-interactive commands.
 - **Re-launch anytime**: Run `dev` or `d` from anywhere to switch projects.
 
