@@ -1,0 +1,1257 @@
+#!/usr/bin/env python3
+"""
+dev-launcher — Fast, colorful TUI project selector for ~/dev in WSL.
+
+All UI rendering and keyboard I/O goes to /dev/tty so stdout cleanly returns
+the chosen action (`cd\t<path>\t` or `run\t<path>\t<cmd>`) to the parent shell.
+"""
+
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import json
+import os
+import re
+import select
+import shutil
+import signal
+import subprocess
+import sys
+import termios
+import time
+import tty
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
+
+
+# ---------------------------------------------------------------------------
+# Configuration
+# ---------------------------------------------------------------------------
+
+DEV_DIR = Path(os.environ.get("DEV_LAUNCHER_DIR", str(Path.home() / "dev"))).expanduser()
+CACHE_DIR = Path.home() / ".cache" / "dev-launcher"
+MRU_FILE = CACHE_DIR / "mru.json"
+ZXNEXT_RULES_PATH = os.environ.get("DEV_LAUNCHER_ZXNEXT_RULES", "~/.ai/zxnext/rules.md")
+
+QUICK_TOOLS: List[Tuple[str, str, str]] = [
+    ("c", "claude", "claude"),
+    ("a", "agy", "agy"),
+    ("x", "codex", "codex"),
+    ("v", "code", "code"),
+]
+
+
+# ---------------------------------------------------------------------------
+# ANSI TrueColor palette (Tokyo Night + ZX Spectrum rainbow accent)
+# ---------------------------------------------------------------------------
+
+RST = "\x1b[0m"
+BOLD = "\x1b[1m"
+DIM = "\x1b[2m"
+
+
+def fg(r: int, g: int, b: int) -> str:
+    return f"\x1b[38;2;{r};{g};{b}m"
+
+
+def bg(r: int, g: int, b: int) -> str:
+    return f"\x1b[48;2;{r};{g};{b}m"
+
+
+C_BORDER = fg(65, 72, 104)       # #414868
+C_BORDER_HI = fg(125, 207, 255)  # #7DCFFF
+C_TITLE = fg(192, 202, 245)      # #C0CAF5
+C_TEXT = fg(192, 202, 245)       # #C0CAF5
+C_WHITE = fg(240, 244, 255)      # #F0F4FF
+C_MUTED = fg(108, 118, 158)      # #6C769E
+C_SUBTLE = fg(76, 84, 120)       # #4C5478
+C_CYAN = fg(125, 207, 255)       # #7DCFFF
+C_BLUE = fg(122, 162, 247)       # #7AA2F7
+C_PURPLE = fg(187, 154, 247)     # #BB9AF7
+C_GREEN = fg(158, 206, 106)      # #9ECE6A
+C_YELLOW = fg(224, 175, 104)     # #E0AF68
+C_ORANGE = fg(255, 158, 100)     # #FF9E64
+C_RED = fg(247, 118, 142)        # #F7768E
+C_SEL_BG = bg(38, 44, 68)        # #262C44
+C_MODAL_BG = bg(26, 30, 46)      # #1A1E2E
+C_INPUT_BG = bg(36, 42, 64)      # #242A40
+
+# ZX Spectrum 45-degree rainbow ribbon (5 cells wide)
+ZX_RIBBON = (
+    f"{fg(235, 64, 52)}◢"
+    f"{bg(235, 64, 52)}{fg(245, 208, 42)}◢"
+    f"{bg(245, 208, 42)}{fg(64, 204, 88)}◢"
+    f"{bg(64, 204, 88)}{fg(56, 189, 248)}◢"
+    f"{RST}{fg(56, 189, 248)}◤{RST}"
+)
+ZX_RIBBON_WIDTH = 5
+
+ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+
+
+def vis_len(s: str) -> int:
+    return len(ANSI_RE.sub("", s))
+
+
+def pad_or_trim(s: str, width: int) -> str:
+    """Pad with spaces or trim (preserving ANSI reset) to exact visible width."""
+    if width <= 0:
+        return ""
+    out: List[str] = []
+    v = 0
+    i = 0
+    n = len(s)
+    while i < n:
+        if s[i] == "\x1b":
+            m = ANSI_RE.match(s, i)
+            if m:
+                out.append(m.group(0))
+                i = m.end()
+                continue
+        if v >= width:
+            break
+        out.append(s[i])
+        v += 1
+        i += 1
+    if v < width:
+        out.append(" " * (width - v))
+    return "".join(out)
+
+
+def trunc_plain(text: str, width: int) -> str:
+    if width <= 0:
+        return ""
+    if len(text) <= width:
+        return text
+    if width == 1:
+        return "…"
+    return text[: width - 1] + "…"
+
+
+# ---------------------------------------------------------------------------
+# Data models & project inspection
+# ---------------------------------------------------------------------------
+
+@dataclass
+class CommitInfo:
+    short_hash: str
+    subject: str
+    rel_time: str
+
+
+@dataclass
+class ProjectInfo:
+    name: str
+    path: Path
+    mtime: float
+    mru_ts: float = 0.0
+    loaded: bool = False
+    is_git: bool = False
+    branch: str = ""
+    modified: int = 0
+    untracked: int = 0
+    ahead: int = 0
+    behind: int = 0
+    last_commit_ts: float = 0.0
+    last_commit_rel: str = ""
+    commits: List[CommitInfo] = field(default_factory=list)
+    stack: str = ""
+    stack_color: str = C_MUTED
+    file_count: int = 0
+    top_entries: List[str] = field(default_factory=list)
+
+    @property
+    def sort_key_recent(self) -> float:
+        return max(self.mru_ts, self.last_commit_ts, self.mtime)
+
+
+def format_rel_time(ts: float) -> str:
+    if ts <= 0:
+        return "unknown"
+    delta = max(0, int(time.time() - ts))
+    if delta < 60:
+        return "just now"
+    if delta < 3600:
+        return f"{delta // 60}m ago"
+    if delta < 86400:
+        return f"{delta // 3600}h ago"
+    if delta < 86400 * 30:
+        return f"{delta // 86400}d ago"
+    if delta < 86400 * 365:
+        return f"{delta // (86400 * 30)}mo ago"
+    return f"{delta // (86400 * 365)}y ago"
+
+
+def detect_stack(path: Path, entries: List[str]) -> Tuple[str, str]:
+    lower_name = path.name.lower()
+    entry_set = set(entries)
+
+    if not entries:
+        return ("Empty", C_MUTED)
+
+    # ZX Spectrum Next detection
+    if (
+        "zpragma.inc" in entry_set
+        or "zxnext" in lower_name
+        or lower_name.endswith("-next")
+    ):
+        return ("ZX Next", C_ORANGE)
+
+    if "Makefile" in entry_set:
+        try:
+            head = (path / "Makefile").read_text(errors="ignore")[:1500].lower()
+            if "z88dk" in head or "zxnext" in head or ".nex" in head or "zcc" in head:
+                return ("ZX Next", C_ORANGE)
+        except OSError:
+            pass
+
+    if any(e.endswith(".sln") or e.endswith(".csproj") for e in entries) or "Directory.Build.props" in entry_set:
+        return (".NET / C#", C_PURPLE)
+
+    if "Cargo.toml" in entry_set:
+        return ("Rust", C_ORANGE)
+
+    if "go.mod" in entry_set:
+        return ("Go", C_CYAN)
+
+    if "package.json" in entry_set:
+        if "index.html" in entry_set:
+            return ("Node / Web", C_GREEN)
+        return ("Node / JS", C_GREEN)
+
+    if "pyproject.toml" in entry_set or "requirements.txt" in entry_set or "setup.py" in entry_set:
+        if "systemd" in entry_set or "inventory" in entry_set:
+            return ("Python / Ops", C_BLUE)
+        return ("Python", C_BLUE)
+
+    if "Dockerfile" in entry_set or "docker-compose.yml" in entry_set or "compose.yml" in entry_set:
+        return ("Docker", C_CYAN)
+
+    if "homeassistant" in entry_set or "gatus" in entry_set or "systemd" in entry_set:
+        return ("Infra / Ops", C_CYAN)
+
+    if "Makefile" in entry_set or "CMakeLists.txt" in entry_set:
+        return ("C / Make", C_YELLOW)
+
+    if any(e.endswith((".png", ".jpg", ".svg", ".webp")) for e in entries):
+        return ("Assets / Docs", C_RED)
+
+    if any(e.endswith(".md") for e in entries):
+        return ("Docs", C_MUTED)
+
+    return ("Project", C_MUTED)
+
+
+def run_git(path: Path, args: List[str], timeout: float = 1.5) -> Optional[str]:
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(path), *args],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+        if proc.returncode == 0:
+            return proc.stdout
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return None
+
+
+def inspect_project(proj: ProjectInfo) -> None:
+    try:
+        raw_entries = sorted(
+            [e.name for e in os.scandir(proj.path) if e.name != ".git"],
+            key=lambda s: (s.startswith("."), s.lower()),
+        )
+    except OSError:
+        raw_entries = []
+
+    proj.file_count = len(raw_entries)
+    proj.top_entries = raw_entries[:8]
+    proj.stack, proj.stack_color = detect_stack(proj.path, raw_entries)
+
+    git_dir = proj.path / ".git"
+    if git_dir.exists():
+        proj.is_git = True
+        status_out = run_git(proj.path, ["status", "--porcelain=v1", "-b"])
+        if status_out is not None:
+            lines = status_out.splitlines()
+            if lines and lines[0].startswith("## "):
+                header = lines[0][3:]
+                if "..." in header:
+                    branch_part, rest = header.split("...", 1)
+                    proj.branch = branch_part.strip()
+                    m_ahead = re.search(r"ahead (\d+)", rest)
+                    m_behind = re.search(r"behind (\d+)", rest)
+                    if m_ahead:
+                        proj.ahead = int(m_ahead.group(1))
+                    if m_behind:
+                        proj.behind = int(m_behind.group(1))
+                else:
+                    proj.branch = header.replace("No commits yet on ", "").strip()
+            mod = 0
+            untr = 0
+            for ln in lines[1:]:
+                if ln.startswith("??"):
+                    untr += 1
+                elif ln.strip():
+                    mod += 1
+            proj.modified = mod
+            proj.untracked = untr
+
+        log_out = run_git(
+            proj.path,
+            ["log", "-n", "4", "--format=%h%x1f%ct%x1f%cr%x1f%s"],
+        )
+        if log_out:
+            commits: List[CommitInfo] = []
+            for ln in log_out.splitlines():
+                parts = ln.split("\x1f")
+                if len(parts) == 4:
+                    h, ts_s, rel, subj = parts
+                    if not commits:
+                        try:
+                            proj.last_commit_ts = float(ts_s)
+                        except ValueError:
+                            pass
+                        proj.last_commit_rel = rel
+                    commits.append(CommitInfo(h, subj, rel))
+            proj.commits = commits
+
+    proj.loaded = True
+
+
+def load_mru() -> Dict[str, float]:
+    try:
+        data = json.loads(MRU_FILE.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            return {str(k): float(v) for k, v in data.items()}
+    except (OSError, ValueError, TypeError):
+        pass
+    return {}
+
+
+def save_mru(name: str) -> None:
+    try:
+        CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        data = load_mru()
+        data[name] = time.time()
+        # Keep most recent 200 entries
+        trimmed = dict(sorted(data.items(), key=lambda kv: kv[1], reverse=True)[:200])
+        MRU_FILE.write_text(json.dumps(trimmed, indent=2), encoding="utf-8")
+    except OSError:
+        pass
+
+
+def scan_projects(dev_dir: Path) -> List[ProjectInfo]:
+    mru = load_mru()
+    projects: List[ProjectInfo] = []
+    if not dev_dir.exists():
+        return projects
+    try:
+        for entry in os.scandir(dev_dir):
+            if not entry.is_dir(follow_symlinks=True):
+                continue
+            if entry.name.startswith("."):
+                continue
+            try:
+                st = entry.stat()
+                mtime = st.st_mtime
+            except OSError:
+                mtime = 0.0
+            projects.append(
+                ProjectInfo(
+                    name=entry.name,
+                    path=Path(entry.path),
+                    mtime=mtime,
+                    mru_ts=mru.get(entry.name, 0.0),
+                )
+            )
+    except OSError:
+        pass
+    projects.sort(key=lambda p: (-p.sort_key_recent, p.name.lower()))
+    return projects
+
+
+def fuzzy_match(query: str, text: str) -> bool:
+    if not query:
+        return True
+    q = query.lower()
+    t = text.lower()
+    if q in t:
+        return True
+    it = iter(t)
+    return all(ch in it for ch in q)
+
+
+# ---------------------------------------------------------------------------
+# Keyboard reader (raw mode via /dev/tty)
+# ---------------------------------------------------------------------------
+
+def read_key(fd: int) -> str:
+    b = os.read(fd, 1)
+    if not b:
+        return ""
+    ch = b[0]
+    if ch == 0x1B:
+        # Possible escape sequence — wait briefly for trailing bytes
+        r, _, _ = select.select([fd], [], [], 0.025)
+        if not r:
+            return "ESC"
+        seq = os.read(fd, 16)
+        if seq.startswith(b"[A") or seq.startswith(b"OA"):
+            return "UP"
+        if seq.startswith(b"[B") or seq.startswith(b"OB"):
+            return "DOWN"
+        if seq.startswith(b"[C") or seq.startswith(b"OC"):
+            return "RIGHT"
+        if seq.startswith(b"[D") or seq.startswith(b"OD"):
+            return "LEFT"
+        if seq.startswith(b"[5~"):
+            return "PGUP"
+        if seq.startswith(b"[6~"):
+            return "PGDN"
+        if seq.startswith(b"[H") or seq.startswith(b"[1~"):
+            return "HOME"
+        if seq.startswith(b"[F") or seq.startswith(b"[4~"):
+            return "END"
+        if seq.startswith(b"[3~"):
+            return "DEL"
+        if seq.startswith(b"[Z"):
+            return "SHIFT_TAB"
+        return "ESC"
+    if ch in (0x0D, 0x0A):
+        return "ENTER"
+    if ch in (0x7F, 0x08):
+        return "BACKSPACE"
+    if ch == 0x09:
+        return "TAB"
+    if ch == 0x03:
+        return "CTRL_C"
+    if ch == 0x04:
+        return "CTRL_D"
+    if ch == 0x15:
+        return "CTRL_U"
+    # Decode UTF-8 multi-byte characters if needed
+    if ch >= 0xC0:
+        extra = 1 if ch < 0xE0 else (2 if ch < 0xF0 else 3)
+        b += os.read(fd, extra)
+    try:
+        return b.decode("utf-8", errors="ignore")
+    except Exception:
+        return ""
+
+
+# ---------------------------------------------------------------------------
+# TUI Application
+# ---------------------------------------------------------------------------
+
+class DevLauncherApp:
+    ITEM_PROJECT = "project"
+    ITEM_NEW = "new"
+    ITEM_EXIT = "exit"
+
+    def __init__(self, dev_dir: Path, startup_mode: bool = False) -> None:
+        self.dev_dir = dev_dir
+        self.startup_mode = startup_mode
+        self.projects: List[ProjectInfo] = scan_projects(dev_dir)
+        self.sort_mode: str = "recent"  # "recent" | "alpha"
+        self.filter_text: str = ""
+        self.filter_active: bool = False
+        self.selected_idx: int = 0
+        self.scroll_offset: int = 0
+
+        # Available quick-launch tools on PATH
+        self.quick_tools: List[Tuple[str, str, str]] = [
+            (key, label, cmd)
+            for key, label, cmd in QUICK_TOOLS
+            if shutil.which(cmd) is not None
+        ]
+
+        # Create-new-folder modal state
+        self.modal_open: bool = False
+        self.modal_focus: int = 0  # 0=name, 1=git_init, 2=zxnext_agents
+        self.modal_name: str = ""
+        self.modal_git_init: bool = True
+        self.modal_zxnext: bool = False
+        self.modal_error: str = ""
+
+        # Result: (action, path, cmd)
+        self.result: Optional[Tuple[str, str, str]] = None
+        self.running: bool = True
+        self.needs_redraw: bool = True
+
+        # Self-pipe for background git loader + SIGWINCH wakeups
+        self.wake_r, self.wake_w = os.pipe()
+        os.set_blocking(self.wake_r, False)
+        os.set_blocking(self.wake_w, False)
+
+    def wake(self) -> None:
+        try:
+            os.write(self.wake_w, b"w")
+        except OSError:
+            pass
+
+    def drain_wake(self) -> None:
+        try:
+            while os.read(self.wake_r, 64):
+                pass
+        except OSError:
+            pass
+
+    def sort_projects(self) -> None:
+        if self.sort_mode == "recent":
+            self.projects.sort(key=lambda p: (-p.sort_key_recent, p.name.lower()))
+        else:
+            self.projects.sort(key=lambda p: p.name.lower())
+
+    def visible_items(self) -> List[Tuple[str, Optional[ProjectInfo]]]:
+        items: List[Tuple[str, Optional[ProjectInfo]]] = []
+        for p in self.projects:
+            if fuzzy_match(self.filter_text, p.name):
+                items.append((self.ITEM_PROJECT, p))
+        items.append((self.ITEM_NEW, None))
+        items.append((self.ITEM_EXIT, None))
+        return items
+
+    def clamp_selection(self, items_len: int) -> None:
+        if items_len <= 0:
+            self.selected_idx = 0
+        else:
+            self.selected_idx = max(0, min(self.selected_idx, items_len - 1))
+
+    # -- Rendering ----------------------------------------------------------
+
+    def render(self, cols: int, rows: int) -> str:
+        # Minimum safe bounds
+        w = max(40, min(cols, 118))
+        h = max(14, min(rows, 32))
+        left_margin = max(0, (cols - w) // 2)
+        top_margin = max(0, (rows - h) // 2)
+
+        items = self.visible_items()
+        self.clamp_selection(len(items))
+        sel_kind, sel_proj = items[self.selected_idx]
+
+        inner_w = w - 2
+        split = inner_w >= 68
+        if split:
+            left_w = max(28, int(inner_w * 0.44))
+            right_w = inner_w - left_w - 1  # 1 char for vertical divider │
+        else:
+            left_w = inner_w
+            right_w = 0
+
+        body_h = h - 2  # excluding top & bottom frame borders
+
+        # -- Build Top Border --
+        sort_label = "recent" if self.sort_mode == "recent" else "A–Z"
+        ribbon_block = f" {ZX_RIBBON} "
+        full_title = (
+            f" {C_CYAN}{BOLD}◈ ~/dev{RST}"
+            f"{C_MUTED} · {len(self.projects)} folders · {sort_label} {RST}"
+        )
+        short_title = f" {C_CYAN}{BOLD}◈ ~/dev{RST} "
+        if vis_len(full_title) + ZX_RIBBON_WIDTH + 3 <= inner_w:
+            title_left = full_title
+            show_ribbon = True
+        elif vis_len(short_title) + ZX_RIBBON_WIDTH + 3 <= inner_w:
+            title_left = short_title
+            show_ribbon = True
+        else:
+            title_left = short_title
+            show_ribbon = False
+
+        if show_ribbon:
+            dash_count = max(1, inner_w - vis_len(title_left) - (ZX_RIBBON_WIDTH + 2))
+            top_line = (
+                f"{C_BORDER}╭{RST}"
+                f"{title_left}"
+                f"{C_BORDER}{'─' * dash_count}{RST}"
+                f"{ribbon_block}"
+                f"{C_BORDER}╮{RST}"
+            )
+        else:
+            dash_count = max(1, inner_w - vis_len(title_left))
+            top_line = (
+                f"{C_BORDER}╭{RST}"
+                f"{title_left}"
+                f"{C_BORDER}{'─' * dash_count}╮{RST}"
+            )
+
+        # -- Build Left Pane Lines --
+        left_lines: List[str] = []
+
+        # Row 0: Filter bar
+        if self.filter_active:
+            cursor_ch = f"{C_CYAN}▌{RST}"
+            f_txt = trunc_plain(self.filter_text, max(1, left_w - 8))
+            filter_bar = f" {C_CYAN}/{RST} {C_WHITE}{f_txt}{cursor_ch}"
+        elif self.filter_text:
+            f_txt = trunc_plain(self.filter_text, max(1, left_w - 10))
+            filter_bar = f" {C_CYAN}/{RST} {C_TEXT}{f_txt} {C_MUTED}(/ edit){RST}"
+        else:
+            filter_bar = f" {C_SUBTLE}/ press / to filter...{RST}"
+        left_lines.append(pad_or_trim(filter_bar, left_w))
+        left_lines.append(f" {C_SUBTLE}{'─' * max(1, left_w - 2)}{RST} ")
+
+        # Reserve 3 bottom rows in left pane: divider + [+] + [~]
+        proj_items = [it for it in items if it[0] == self.ITEM_PROJECT]
+        list_slots = max(1, body_h - 5)
+
+        # Compute scroll offset for projects
+        if self.selected_idx < len(proj_items):
+            if self.selected_idx < self.scroll_offset:
+                self.scroll_offset = self.selected_idx
+            elif self.selected_idx >= self.scroll_offset + list_slots:
+                self.scroll_offset = self.selected_idx - list_slots + 1
+        self.scroll_offset = max(0, min(self.scroll_offset, max(0, len(proj_items) - list_slots)))
+
+        if not proj_items:
+            msg = "  No matching folders" if self.filter_text else "  (~/dev is empty)"
+            left_lines.append(pad_or_trim(f"{C_MUTED}{msg}{RST}", left_w))
+            for _ in range(list_slots - 1):
+                left_lines.append(" " * left_w)
+        else:
+            for slot in range(list_slots):
+                idx = self.scroll_offset + slot
+                if idx >= len(proj_items):
+                    left_lines.append(" " * left_w)
+                    continue
+                _, p = proj_items[idx]
+                assert p is not None
+                is_sel = idx == self.selected_idx
+
+                # Status dot
+                if not p.loaded:
+                    dot = f"{C_SUBTLE}·{RST}"
+                elif p.is_git:
+                    if p.modified > 0 or p.untracked > 0:
+                        dot = f"{C_YELLOW}●{RST}"
+                    else:
+                        dot = f"{C_GREEN}✓{RST}"
+                else:
+                    dot = f"{C_SUBTLE}○{RST}"
+
+                # Number hint (1-9 for top 9 visible projects when not filtering)
+                num_str = f"{idx + 1}" if idx < 9 else " "
+                name_max = max(4, left_w - 9)
+                disp_name = trunc_plain(p.name, name_max)
+
+                if is_sel:
+                    row_content = (
+                        f"{C_SEL_BG} {C_PURPLE}{BOLD}▸{RST}{C_SEL_BG} "
+                        f"{C_CYAN}{num_str}{RST}{C_SEL_BG} "
+                        f"{C_WHITE}{BOLD}{disp_name:<{name_max}}{RST}{C_SEL_BG} "
+                        f"{dot}{C_SEL_BG} "
+                    )
+                    left_lines.append(pad_or_trim(row_content, left_w) + RST)
+                else:
+                    row_content = (
+                        f"   {C_SUBTLE}{num_str}{RST} "
+                        f"{C_TEXT}{disp_name:<{name_max}}{RST} "
+                        f"{dot} "
+                    )
+                    left_lines.append(pad_or_trim(row_content, left_w))
+
+        # Scroll indicator or separator before actions
+        if len(proj_items) > list_slots:
+            shown_end = min(len(proj_items), self.scroll_offset + list_slots)
+            hint = f" {self.scroll_offset + 1}–{shown_end}/{len(proj_items)} "
+            rem = max(0, left_w - len(hint) - 4)
+            left_lines.append(f" {C_SUBTLE}──{hint}{'─' * rem}{RST} ")
+        else:
+            left_lines.append(f" {C_SUBTLE}{'─' * max(1, left_w - 2)}{RST} ")
+
+        # Action rows: [+] Create new folder, [~] Exit to ~/dev
+        new_idx = len(proj_items)
+        exit_idx = len(proj_items) + 1
+
+        for act_idx, badge, badge_col, label in [
+            (new_idx, "[+]", C_GREEN, "Create new folder  (n)"),
+            (exit_idx, "[~]", C_BLUE, "Exit to ~/dev"),
+        ]:
+            is_sel = self.selected_idx == act_idx
+            lbl = trunc_plain(label, max(4, left_w - 8))
+            if is_sel:
+                row = (
+                    f"{C_SEL_BG} {C_PURPLE}{BOLD}▸{RST}{C_SEL_BG} "
+                    f"{badge_col}{BOLD}{badge}{RST}{C_SEL_BG} "
+                    f"{C_WHITE}{BOLD}{lbl}{RST}{C_SEL_BG}"
+                )
+                left_lines.append(pad_or_trim(row, left_w) + RST)
+            else:
+                row = f"   {badge_col}{badge}{RST} {C_MUTED}{lbl}{RST}"
+                left_lines.append(pad_or_trim(row, left_w))
+
+        # Ensure left_lines has exact body_h length
+        while len(left_lines) < body_h:
+            left_lines.append(" " * left_w)
+        left_lines = left_lines[:body_h]
+
+        # -- Build Right Pane Lines (Preview) --
+        right_lines: List[str] = []
+        if split:
+            right_lines = self.render_preview(sel_kind, sel_proj, right_w, body_h)
+
+        # -- Build Bottom Footer Border --
+        esc_lbl = "Esc ~/dev" if self.startup_mode else "Esc cancel"
+        if self.filter_active:
+            foot_candidates = [
+                f" {C_CYAN}FILTER{RST}{C_MUTED} · type to match · Enter select · Esc clear {RST}",
+                f" {C_CYAN}FILTER{RST}{C_MUTED} · Enter select · Esc clear {RST}",
+                f" {C_CYAN}FILTER{RST} ",
+            ]
+        else:
+            foot_candidates = [
+                f" {C_MUTED}↑↓/jk move · 1-9 jump · / filter · n new · s sort · {esc_lbl} {RST}",
+                f" {C_MUTED}↑↓ move · 1-9 jump · / filter · n new · {esc_lbl} {RST}",
+                f" {C_MUTED}↑↓ · Enter · / · n new · {esc_lbl} {RST}",
+                f" {C_MUTED}↑↓ · Enter · Esc {RST}",
+            ]
+        foot_txt = foot_candidates[-1]
+        for cand in foot_candidates:
+            if vis_len(cand) <= inner_w - 1:
+                foot_txt = cand
+                break
+        if vis_len(foot_txt) > inner_w - 1:
+            foot_txt = pad_or_trim(foot_txt, max(0, inner_w - 1)) + RST
+        foot_dashes = max(1, inner_w - vis_len(foot_txt))
+        bottom_line = (
+            f"{C_BORDER}╰{RST}"
+            f"{foot_txt}"
+            f"{C_BORDER}{'─' * foot_dashes}╯{RST}"
+        )
+
+        # -- Assemble Frame --
+        frame_lines: List[str] = [top_line]
+        for row_i in range(body_h):
+            if split:
+                line = (
+                    f"{C_BORDER}│{RST}"
+                    f"{left_lines[row_i]}{RST}"
+                    f"{C_SUBTLE}│{RST}"
+                    f"{right_lines[row_i]}{RST}"
+                    f"{C_BORDER}│{RST}"
+                )
+            else:
+                line = (
+                    f"{C_BORDER}│{RST}"
+                    f"{left_lines[row_i]}{RST}"
+                    f"{C_BORDER}│{RST}"
+                )
+            frame_lines.append(line)
+        frame_lines.append(bottom_line)
+
+        # Render onto screen
+        out: List[str] = ["\x1b[H\x1b[2J"]
+        for i, fl in enumerate(frame_lines):
+            out.append(f"\x1b[{top_margin + i + 1};{left_margin + 1}H{fl}{RST}")
+
+        # Float modal cleanly on top of the frame using cursor positioning
+        if self.modal_open:
+            out.extend(self.render_modal_overlay(w, h, left_margin, top_margin))
+
+        return "".join(out)
+
+    def render_preview(
+        self,
+        kind: str,
+        proj: Optional[ProjectInfo],
+        w: int,
+        h: int,
+    ) -> List[str]:
+        lines: List[str] = []
+        pw = max(10, w - 3)  # inner text width with 2-char left pad, 1-char right pad
+
+        def add(text: str = "") -> None:
+            lines.append(pad_or_trim(f"  {text}", w))
+
+        if kind == self.ITEM_PROJECT and proj is not None:
+            # Title + stack badge
+            badge = f"[{proj.stack}]" if proj.stack else ""
+            title_max = max(6, pw - len(badge) - 2)
+            title = trunc_plain(proj.name, title_max)
+            gap = max(1, pw - len(title) - len(badge))
+            add(f"{C_WHITE}{BOLD}{title}{RST}{' ' * gap}{proj.stack_color}{badge}{RST}")
+            add(f"{C_MUTED}{trunc_plain('~/dev/' + proj.name, pw)}{RST}")
+            add(f"{C_SUBTLE}{'─' * pw}{RST}")
+
+            if not proj.loaded:
+                add(f"{C_MUTED}Loading repository info…{RST}")
+            elif proj.is_git:
+                # Branch + ahead/behind
+                sync_parts = []
+                if proj.ahead:
+                    sync_parts.append(f"↑{proj.ahead}")
+                if proj.behind:
+                    sync_parts.append(f"↓{proj.behind}")
+                sync_plain = ("  " + " ".join(sync_parts)) if sync_parts else ""
+                sync_str = f"  {C_CYAN}{' '.join(sync_parts)}{RST}" if sync_parts else ""
+                branch = trunc_plain(proj.branch or "detached", max(6, pw - 8 - len(sync_plain)))
+                add(f"{C_MUTED}Branch  {RST}{C_PURPLE}{branch}{RST}{sync_str}")
+
+                # Working tree status
+                if proj.modified == 0 and proj.untracked == 0:
+                    st_str = f"{C_GREEN}✓ clean{RST}"
+                else:
+                    parts = []
+                    if proj.modified:
+                        parts.append(f"{proj.modified} modified")
+                    if proj.untracked:
+                        parts.append(f"{proj.untracked} untracked")
+                    st_str = f"{C_YELLOW}● {' · '.join(parts)}{RST}"
+                add(f"{C_MUTED}Status  {RST}{st_str}")
+
+                act_rel = proj.last_commit_rel or format_rel_time(proj.mtime)
+                add(f"{C_MUTED}Active  {RST}{C_TEXT}{trunc_plain(act_rel, pw - 8)}{RST}")
+                add()
+
+                if proj.commits:
+                    add(f"{C_CYAN}{BOLD}Recent commits{RST}")
+                    for c in proj.commits[:4]:
+                        subj_w = max(8, pw - len(c.short_hash) - 4)
+                        add(
+                            f"{C_SUBTLE}• {C_BLUE}{c.short_hash}{RST} "
+                            f"{C_TEXT}{trunc_plain(c.subject, subj_w)}{RST}"
+                        )
+                else:
+                    add(f"{C_MUTED}(No commits yet){RST}")
+            else:
+                add(f"{C_MUTED}Repo    {RST}{C_SUBTLE}Not a git repository{RST}")
+                add(f"{C_MUTED}Updated {RST}{C_TEXT}{format_rel_time(proj.mtime)}{RST}")
+                add(f"{C_MUTED}Items   {RST}{C_TEXT}{proj.file_count} top-level entries{RST}")
+                add()
+                if proj.top_entries:
+                    add(f"{C_CYAN}{BOLD}Contents{RST}")
+                    for entry in proj.top_entries[:5]:
+                        add(f"{C_SUBTLE}• {C_TEXT}{trunc_plain(entry, pw - 2)}{RST}")
+                else:
+                    add(f"{C_MUTED}(Empty directory){RST}")
+
+            # Footer quick-launch strip inside preview pane
+            while len(lines) < h - 2:
+                add()
+            if len(lines) < h:
+                add(f"{C_SUBTLE}{'─' * pw}{RST}")
+                tool_bits = [f"{C_CYAN}{key}{RST}{C_MUTED} {label}{RST}" for key, label, _ in self.quick_tools]
+                wide_bar = "  ".join([f"{C_WHITE}Enter{RST}{C_MUTED} shell{RST}", *tool_bits])
+                mid_bar = " ".join([f"{C_WHITE}Enter{RST}{C_MUTED} shell{RST}", *tool_bits])
+                compact_bar = "  ".join([f"{C_WHITE}⏎{RST}", *tool_bits])
+                if vis_len(wide_bar) <= pw:
+                    add(wide_bar)
+                elif vis_len(mid_bar) <= pw:
+                    add(mid_bar)
+                else:
+                    add(compact_bar)
+
+        elif kind == self.ITEM_NEW:
+            add(f"{C_GREEN}{BOLD}+ Create New Project{RST}")
+            add(f"{C_MUTED}~/dev/<new-folder>{RST}")
+            add(f"{C_SUBTLE}{'─' * pw}{RST}")
+            add()
+            add(f"{C_TEXT}Create a fresh folder inside ~/dev and{RST}")
+            add(f"{C_TEXT}jump straight into it.{RST}")
+            add()
+            add(f"{C_CYAN}{BOLD}Includes optional setup:{RST}")
+            add(f"{C_SUBTLE}• {C_TEXT}Initialize git repository{RST}")
+            add(f"{C_SUBTLE}• {C_TEXT}Add ZX Next AGENTS.md rules pointer{RST}")
+            add()
+            add(f"{C_MUTED}Press {C_WHITE}Enter{C_MUTED} or {C_GREEN}n{C_MUTED} to open wizard.{RST}")
+
+        else:  # ITEM_EXIT
+            git_cnt = sum(1 for p in self.projects if p.is_git)
+            dirty_cnt = sum(1 for p in self.projects if p.is_git and (p.modified > 0 or p.untracked > 0))
+            add(f"{C_BLUE}{BOLD}~ Exit to ~/dev{RST}")
+            add(f"{C_MUTED}Drop directly into bash in ~/dev{RST}")
+            add(f"{C_SUBTLE}{'─' * pw}{RST}")
+            add()
+            add(f"{C_CYAN}{BOLD}Workspace overview{RST}")
+            add(f"{C_MUTED}Folders      {RST}{C_WHITE}{len(self.projects)}{RST}")
+            add(f"{C_MUTED}Git repos    {RST}{C_WHITE}{git_cnt}{RST}")
+            if dirty_cnt:
+                add(f"{C_MUTED}Uncommitted  {RST}{C_YELLOW}{dirty_cnt} repos with changes{RST}")
+            else:
+                add(f"{C_MUTED}Uncommitted  {RST}{C_GREEN}all clean{RST}")
+            add()
+            add(f"{C_MUTED}Tip: run {C_CYAN}dev{C_MUTED} anytime to reopen this menu.{RST}")
+
+        while len(lines) < h:
+            lines.append(" " * w)
+        return lines[:h]
+
+    def render_modal_overlay(
+        self, frame_w: int, frame_h: int, left_margin: int, top_margin: int
+    ) -> List[str]:
+        mw = min(56, max(36, frame_w - 6))
+        mh = 11
+        if frame_h < mh + 2:
+            return []
+        start_y = top_margin + (frame_h - mh) // 2
+        start_x = left_margin + (frame_w - mw) // 2
+        inner = mw - 2
+
+        def mline(content: str) -> str:
+            return (
+                f"{C_MODAL_BG}{C_BORDER_HI}│{RST}{C_MODAL_BG}"
+                f"{pad_or_trim(content, inner)}{RST}"
+                f"{C_MODAL_BG}{C_BORDER_HI}│{RST}"
+            )
+
+        title = f" {C_GREEN}{BOLD}+ New folder in ~/dev{RST}{C_MODAL_BG} "
+        dashes = max(1, inner - vis_len(title))
+        top = f"{C_MODAL_BG}{C_BORDER_HI}╭{title}{C_BORDER_HI}{'─' * dashes}╮{RST}"
+        bot = f"{C_MODAL_BG}{C_BORDER_HI}╰{'─' * inner}╯{RST}"
+
+        # Input box
+        in_w = max(12, inner - 16)
+        name_disp = self.modal_name[-in_w + 1 :] if len(self.modal_name) >= in_w else self.modal_name
+        cursor = f"{C_CYAN}▌{RST}{C_INPUT_BG}" if self.modal_focus == 0 else ""
+        name_lbl_col = C_CYAN if self.modal_focus == 0 else C_MUTED
+        in_field = pad_or_trim(f"{C_INPUT_BG} {C_WHITE}{name_disp}{cursor}", in_w) + C_MODAL_BG
+
+        # Checkboxes
+        def chk_line(idx: int, checked: bool, label: str) -> str:
+            focused = self.modal_focus == idx
+            ptr = f"{C_PURPLE}▸{RST}{C_MODAL_BG}" if focused else " "
+            box = f"{C_GREEN}[x]{RST}{C_MODAL_BG}" if checked else f"{C_SUBTLE}[ ]{RST}{C_MODAL_BG}"
+            txt_col = f"{C_WHITE}{BOLD}" if focused else C_TEXT
+            return f" {ptr} {box} {txt_col}{trunc_plain(label, inner - 8)}{RST}{C_MODAL_BG}"
+
+        err_row = (
+            f"  {C_RED}{trunc_plain(self.modal_error, inner - 4)}{RST}{C_MODAL_BG}"
+            if self.modal_error
+            else f"  {C_SUBTLE}Target: ~/dev/{trunc_plain(self.modal_name or '<name>', inner - 18)}{RST}{C_MODAL_BG}"
+        )
+
+        modal_rows = [
+            top,
+            mline(""),
+            mline(f"  {name_lbl_col}Folder name:{RST}{C_MODAL_BG} {in_field}"),
+            mline(err_row),
+            mline(""),
+            mline(chk_line(1, self.modal_git_init, "Initialize git repository (git init)")),
+            mline(chk_line(2, self.modal_zxnext, "Add ZX Next AGENTS.md rules pointer")),
+            mline(""),
+            mline(f"  {C_MUTED}Tab/↑↓ field · Space toggle · Enter create{RST}{C_MODAL_BG}"),
+            mline(f"  {C_MUTED}Esc cancel{RST}{C_MODAL_BG}"),
+            bot,
+        ]
+
+        out: List[str] = []
+        for i, mrow in enumerate(modal_rows):
+            out.append(f"\x1b[{start_y + i + 1};{start_x + 1}H{mrow}{RST}")
+        return out
+
+    # -- Actions & Input Handling -------------------------------------------
+
+    def select_project(self, proj: ProjectInfo, cmd: str = "") -> None:
+        save_mru(proj.name)
+        action = "run" if cmd else "cd"
+        self.result = (action, str(proj.path), cmd)
+        self.running = False
+
+    def exit_to_dev(self) -> None:
+        self.result = ("cd", str(self.dev_dir), "")
+        self.running = False
+
+    def open_new_modal(self) -> None:
+        self.modal_open = True
+        self.modal_focus = 0
+        self.modal_name = ""
+        self.modal_git_init = True
+        self.modal_zxnext = False
+        self.modal_error = ""
+
+    def create_new_project(self) -> None:
+        name = self.modal_name.strip()
+        if not name:
+            self.modal_error = "Please enter a folder name."
+            self.modal_focus = 0
+            return
+        if name in (".", "..") or "/" in name or "\\" in name or "\x00" in name:
+            self.modal_error = "Invalid folder name (no slashes allowed)."
+            self.modal_focus = 0
+            return
+        target = self.dev_dir / name
+        if target.exists():
+            self.modal_error = f"'{name}' already exists in ~/dev."
+            self.modal_focus = 0
+            return
+
+        try:
+            target.mkdir(parents=True, exist_ok=False)
+        except OSError as exc:
+            self.modal_error = f"Failed to create: {exc.strerror or exc}"
+            return
+
+        if self.modal_git_init:
+            subprocess.run(
+                ["git", "init", str(target)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            )
+
+        if self.modal_zxnext:
+            agents_md = target / "AGENTS.md"
+            agents_md.write_text(
+                f"# {name}\n\n"
+                f"## ZX Spectrum Next platform rules\n"
+                f"Read `{ZXNEXT_RULES_PATH}` before writing Next hardware, paging, or z88dk code.\n",
+                encoding="utf-8",
+            )
+
+        save_mru(name)
+        self.result = ("cd", str(target), "")
+        self.running = False
+
+    def handle_modal_key(self, key: str) -> None:
+        if key in ("ESC", "CTRL_C"):
+            self.modal_open = False
+            return
+        if key in ("TAB", "DOWN"):
+            self.modal_focus = (self.modal_focus + 1) % 3
+            return
+        if key in ("SHIFT_TAB", "UP"):
+            self.modal_focus = (self.modal_focus - 1) % 3
+            return
+        if key == "ENTER":
+            self.create_new_project()
+            return
+
+        if self.modal_focus == 0:
+            if key == "BACKSPACE":
+                self.modal_name = self.modal_name[:-1]
+                self.modal_error = ""
+            elif key == "CTRL_U":
+                self.modal_name = ""
+                self.modal_error = ""
+            elif len(key) == 1 and key.isprintable() and key not in ("/", "\\"):
+                if len(self.modal_name) < 64:
+                    self.modal_name += key
+                    self.modal_error = ""
+        elif self.modal_focus == 1 and key == " ":
+            self.modal_git_init = not self.modal_git_init
+        elif self.modal_focus == 2 and key == " ":
+            self.modal_zxnext = not self.modal_zxnext
+
+    def handle_filter_key(self, key: str) -> None:
+        items = self.visible_items()
+        if key == "ESC":
+            if self.filter_text:
+                self.filter_text = ""
+                self.selected_idx = 0
+                self.scroll_offset = 0
+            self.filter_active = False
+            return
+        if key == "CTRL_C":
+            self.filter_active = False
+            if self.startup_mode:
+                self.exit_to_dev()
+            else:
+                self.running = False
+            return
+        if key == "ENTER":
+            self.filter_active = False
+            self.activate_selected(items)
+            return
+        if key == "UP":
+            self.selected_idx = (self.selected_idx - 1) % len(items)
+            return
+        if key == "DOWN":
+            self.selected_idx = (self.selected_idx + 1) % len(items)
+            return
+        if key == "BACKSPACE":
+            self.filter_text = self.filter_text[:-1]
+            self.selected_idx = 0
+            self.scroll_offset = 0
+            return
+        if key == "CTRL_U":
+            self.filter_text = ""
+            self.selected_idx = 0
+            self.scroll_offset = 0
+            return
+        if len(key) == 1 and key.isprintable():
+            self.filter_text += key
+            self.selected_idx = 0
+            self.scroll_offset = 0
+
+    def activate_selected(self, items: List[Tuple[str, Optional[ProjectInfo]]], cmd: str = "") -> None:
+        self.clamp_selection(len(items))
+        kind, proj = items[self.selected_idx]
+        if kind == self.ITEM_PROJECT and proj is not None:
+            self.select_project(proj, cmd=cmd)
+        elif kind == self.ITEM_NEW and not cmd:
+            self.open_new_modal()
+        elif kind == self.ITEM_EXIT and not cmd:
+            self.exit_to_dev()
+
+    def handle_key(self, key: str) -> None:
+        if not key:
+            return
+        if self.modal_open:
+            self.handle_modal_key(key)
+            return
+        if self.filter_active:
+            self.handle_filter_key(key)
+            return
+
+        items = self.visible_items()
+        proj_items = [it for it in items if it[0] == self.ITEM_PROJECT]
+
+        if key in ("UP", "k"):
+            self.selected_idx = (self.selected_idx - 1) % len(items)
+        elif key in ("DOWN", "j"):
+            self.selected_idx = (self.selected_idx + 1) % len(items)
+        elif key == "HOME":
+            self.selected_idx = 0
+        elif key == "END":
+            self.selected_idx = len(items) - 1
+        elif key == "PGUP":
+            self.selected_idx = max(0, self.selected_idx - 6)
+        elif key == "PGDN":
+            self.selected_idx = min(len(items) - 1, self.selected_idx + 6)
+        elif key == "ENTER":
+            self.activate_selected(items)
+        elif key == "/":
+            self.filter_active = True
+        elif key == "n":
+            self.open_new_modal()
+        elif key == "s":
+            self.sort_mode = "alpha" if self.sort_mode == "recent" else "recent"
+            self.sort_projects()
+            self.selected_idx = 0
+            self.scroll_offset = 0
+        elif key in ("q", "ESC", "CTRL_C", "CTRL_D"):
+            if self.filter_text and key == "ESC":
+                self.filter_text = ""
+                self.selected_idx = 0
+                self.scroll_offset = 0
+            elif self.startup_mode:
+                self.exit_to_dev()
+            else:
+                self.running = False
+        elif key in "123456789":
+            idx = int(key) - 1
+            if idx < len(proj_items):
+                _, proj = proj_items[idx]
+                assert proj is not None
+                self.select_project(proj)
+        else:
+            # Check quick-launch tool hotkeys (c=claude, a=agy, x=codex)
+            for tkey, _, tcmd in self.quick_tools:
+                if key == tkey:
+                    self.activate_selected(items, cmd=tcmd)
+                    return
+
+    # -- Main Event Loop ----------------------------------------------------
+
+    def run(self) -> Optional[Tuple[str, str, str]]:
+        # Start background metadata inspection so first frame is instant
+        executor = concurrent.futures.ThreadPoolExecutor(max_workers=6)
+
+        def load_one(proj: ProjectInfo) -> None:
+            inspect_project(proj)
+            if self.sort_mode == "recent":
+                # Keep currently selected project stable if user already moved
+                pass
+            self.wake()
+
+        for proj in self.projects:
+            executor.submit(load_one, proj)
+
+        tty_fd = os.open("/dev/tty", os.O_RDWR)
+        old_termios = termios.tcgetattr(tty_fd)
+
+        def on_winch(_signum: int, _frame: object) -> None:
+            self.needs_redraw = True
+            self.wake()
+
+        prev_winch = signal.signal(signal.SIGWINCH, on_winch)
+
+        try:
+            tty.setraw(tty_fd)
+            # Enter alternate screen, hide cursor
+            os.write(tty_fd, b"\x1b[?1049h\x1b[?25l")
+
+            while self.running:
+                if self.needs_redraw:
+                    try:
+                        sz = os.get_terminal_size(tty_fd)
+                        cols, rows = sz.columns, sz.lines
+                    except OSError:
+                        cols, rows = 96, 28
+                    frame = self.render(cols, rows)
+                    os.write(tty_fd, frame.encode("utf-8", errors="replace"))
+                    self.needs_redraw = False
+
+                rlist, _, _ = select.select([tty_fd, self.wake_r], [], [], 0.25)
+                if self.wake_r in rlist:
+                    self.drain_wake()
+                    self.needs_redraw = True
+                if tty_fd in rlist:
+                    key = read_key(tty_fd)
+                    self.handle_key(key)
+                    self.needs_redraw = True
+        finally:
+            signal.signal(signal.SIGWINCH, prev_winch)
+            # Show cursor, leave alternate screen, restore termios
+            try:
+                os.write(tty_fd, b"\x1b[?25h\x1b[?1049l")
+            except OSError:
+                pass
+            termios.tcsetattr(tty_fd, termios.TCSADRAIN, old_termios)
+            os.close(tty_fd)
+            os.close(self.wake_r)
+            os.close(self.wake_w)
+            executor.shutdown(wait=False, cancel_futures=True)
+
+        return self.result
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Interactive ~/dev project launcher")
+    parser.add_argument(
+        "--startup",
+        action="store_true",
+        help="Startup mode (Esc/q exits into ~/dev)",
+    )
+    parser.add_argument(
+        "--dir",
+        type=Path,
+        default=DEV_DIR,
+        help="Target dev directory (default: ~/dev)",
+    )
+    parser.add_argument(
+        "--preview-frame",
+        action="store_true",
+        help="Render a single static frame to stdout for testing",
+    )
+    args = parser.parse_args()
+
+    dev_dir = args.dir.expanduser()
+    dev_dir.mkdir(parents=True, exist_ok=True)
+
+    app = DevLauncherApp(dev_dir=dev_dir, startup_mode=args.startup)
+
+    if args.preview_frame:
+        for p in app.projects:
+            inspect_project(p)
+        app.sort_projects()
+        sys.stdout.write(app.render(100, 24) + "\n")
+        return 0
+
+    result = app.run()
+    if result is not None:
+        action, target, cmd = result
+        sys.stdout.write(f"{action}\t{target}\t{cmd}\n")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
